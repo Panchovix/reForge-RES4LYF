@@ -134,6 +134,8 @@ script_callbacks.on_before_ui(_on_before_ui)
 class RES4LYFScript(scripts.Script):
     """Per-generation parameter overrides for RES4LYF samplers across classic and native families."""
 
+    media_tabs = ("video", "audio")
+
     def title(self) -> str:
         return "RES4LYF"
 

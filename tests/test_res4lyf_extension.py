@@ -320,6 +320,7 @@ def test_script_ui_and_lifecycle():
     from scripts.res4lyf_ext import RES4LYFScript
     import res4lyf_adapter
 
+    assert RES4LYFScript.media_tabs == ("video", "audio")
     script = RES4LYFScript()
     assert script.title() == "RES4LYF"
     with gr.Blocks(analytics_enabled=False):
