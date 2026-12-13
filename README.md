@@ -1,6 +1,8 @@
 # reForge-RES4LYF
 
-Standalone [stable-diffusion-webui-reForge](https://github.com/Panchovix/stable-diffusion-webui-reForge) extension porting the mathematical sampling and scheduler core of [ClownsharkBatwing/RES4LYF](https://github.com/ClownsharkBatwing/RES4LYF) (upstream commit `cb2c312d979b3ab4aaca97a3b70f892f4be554f4`).
+Standalone [stable-diffusion-webui-reForge](https://github.com/Panchovix/stable-diffusion-webui-reForge) extension porting the mathematical sampling and scheduler core of [ClownsharkBatwing/RES4LYF](https://github.com/ClownsharkBatwing/RES4LYF) (base upstream commit `cb2c312d979b3ab4aaca97a3b70f892f4be554f4`).
+
+This fork also includes selected fixes by drozbay from RES4LYF 1.2.3. [4da460172](https://github.com/ClownsharkBatwing/RES4LYF/commit/4da4601729ca5dec1a7e3bfe20c40df631980eaf) fixes mixed-precision WCT guides, multistep detail boost and sampler swaps based on an error threshold. [2e1354f7f](https://github.com/ClownsharkBatwing/RES4LYF/commit/2e1354f7ffa2cb2e94632b47df158b53ef341f17) isolates Laplacian and Student's t noise generation from the global RNG. PyWavelets remains optional.
 
 ## Features
 
