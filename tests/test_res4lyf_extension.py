@@ -8,22 +8,64 @@ import gradio as gr
 import torch
 
 EXT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REFORGE_ROOT = os.environ.get("REFORGE_ROOT", "/run/media/pancho/MX500/cosas_linux/sd/reforge-dev")
+
+
+def _discover_reforge_root() -> str:
+    env_root = os.environ.get("REFORGE_ROOT")
+    if env_root:
+        return env_root
+    parent_two = os.path.abspath(os.path.join(EXT_ROOT, "..", ".."))
+    for cand in (
+        parent_two,
+        os.path.join(parent_two, "achange"),
+        os.path.join(parent_two, "reforge-dev"),
+        os.path.join(parent_two, "stable-diffusion-webui-reforge"),
+    ):
+        if os.path.isdir(os.path.join(cand, "modules_forge")):
+            return cand
+    return parent_two
+
+
+REFORGE_ROOT = _discover_reforge_root()
+_BOOTSTRAPPED = False
+_MODULE_TMPDIR = None
 
 
 def _bootstrap_cpu(data_dir: str) -> None:
+    global _BOOTSTRAPPED
+    if _BOOTSTRAPPED:
+        return
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
     for p in (REFORGE_ROOT, EXT_ROOT):
-        if p not in sys.path:
+        if p and p not in sys.path:
             sys.path.insert(0, p)
-    sys.argv = [sys.argv[0], "--always-cpu", "--skip-torch-cuda-test", "--data-dir", data_dir]
-    from modules_forge import bootstrap
+    saved_argv = list(sys.argv)
+    try:
+        sys.argv = [sys.argv[0], "--always-cpu", "--skip-torch-cuda-test", "--data-dir", data_dir]
+        from modules_forge import bootstrap
 
-    bootstrap.initialize()
-    from modules import shared_init
+        bootstrap.initialize()
+        from modules import shared_init
 
-    shared_init.initialize()
-    import modules.processing  # noqa: F401
+        shared_init.initialize()
+        import modules.processing  # noqa: F401
+    finally:
+        sys.argv = saved_argv
+    _BOOTSTRAPPED = True
+
+
+def setup_module(_module=None) -> None:
+    global _MODULE_TMPDIR
+    if not _BOOTSTRAPPED:
+        _MODULE_TMPDIR = tempfile.TemporaryDirectory()
+        _bootstrap_cpu(_MODULE_TMPDIR.name)
+
+
+def teardown_module(_module=None) -> None:
+    global _MODULE_TMPDIR
+    if _MODULE_TMPDIR is not None:
+        _MODULE_TMPDIR.cleanup()
+        _MODULE_TMPDIR = None
 
 
 def _make_native_toy_unet(*, flow: bool = True, channels: int = 4):
@@ -153,11 +195,20 @@ def test_isolation_and_pywt_fallback():
     bad = [m for m in sys.modules if m in {"server", "nodes", "folder_paths", "latent_preview"} or m.startswith("comfy_api")]
     assert not bad, f"Unexpected ComfyUI imports: {bad}"
 
-    # Verify WaveletNoiseGenerator works cleanly when pywt is installed and raises helpful RuntimeError if pywt is None
+    # Verify WaveletNoiseGenerator works cleanly when pywt is installed (or stubbed) and raises helpful RuntimeError if pywt is None
     x_dummy = torch.zeros(1, 4, 8, 8, dtype=torch.float32)
     wng = noise_classes.WaveletNoiseGenerator(x=x_dummy, seed=7)
-    out = wng.generate()
-    assert out.shape == (1, 4, 8, 8) and torch.isfinite(out).all()
+    if noise_classes.pywt is not None:
+        out = wng.generate()
+        assert out.shape == (1, 4, 8, 8) and torch.isfinite(out).all()
+    else:
+        fake_pywt = types.SimpleNamespace(
+            wavedecn=lambda arr, **kw: [arr],
+            waverecn=lambda coeffs, **kw: coeffs[0].numpy(),
+        )
+        with mock.patch.object(noise_classes, "pywt", fake_pywt):
+            out = wng.generate()
+            assert out.shape == (1, 4, 8, 8) and torch.isfinite(out).all()
 
     with mock.patch.object(noise_classes, "pywt", None):
         gng = noise_classes.GaussianNoiseGenerator(x=x_dummy, seed=7)
@@ -276,8 +327,13 @@ def test_native_and_classic_sampling_cpu():
     sigmas = comfy.samplers.calculate_sigmas(unet_flow.get_model_object("model_sampling"), "bong_tangent", 4)
     sample_fn = comfy.samplers.sampler_object("res_2s").sampler_function
 
+    from res4lyf_core.beta import noise_classes
+
     outs = {}
-    for eta_val, noise_t in ((0.0, "gaussian"), (0.8, "gaussian"), (0.8, "brownian"), (0.8, "fractal"), (0.8, "perlin"), (0.8, "studentt"), (0.8, "wavelet")):
+    noise_cases = [(0.0, "gaussian"), (0.8, "gaussian"), (0.8, "brownian"), (0.8, "fractal"), (0.8, "perlin"), (0.8, "studentt")]
+    if noise_classes.pywt is not None:
+        noise_cases.append((0.8, "wavelet"))
+    for eta_val, noise_t in noise_cases:
         res4lyf_adapter.set_active_options({"override_options": True, "eta": eta_val, "eta_substep": eta_val, "noise_sampler_type": noise_t, "noise_sampler_type_substep": noise_t, "noise_seed": 99})
         try:
             outs[(eta_val, noise_t)] = sampling_host.sample_native(
@@ -348,6 +404,258 @@ def test_script_ui_and_lifecycle():
     assert res4lyf_adapter.get_active_options() is None
 
 
+def test_batch_per_row_seed_invariance():
+    import comfy.samplers
+    import res4lyf_adapter
+    from res4lyf_core.beta import NOISE_GENERATOR_CLASSES, BatchedNoiseGenerator, PackedNoiseGenerator, sample_rk_beta
+
+    res4lyf_adapter.sync_registrations(show_all_samplers=False, show_all_schedulers=False)
+    try:
+        # 1. Classic pipeline per-row seed invariance for RES 2M, RES 2S, DEIS 2M
+        #    via BOTH extra_args["row_seeds"] = [100, 101] AND model.sampler.p.seeds = [100, 101]
+        cfg_denoiser, dummy_sampler, _ = _make_classic_toy_cfg_denoiser()
+        disc_sigmas = res4lyf_adapter._CURATED_SCHEDULER_SPECS[0]["handler"](
+            cfg_denoiser.inner_model.inner_model.forge_objects.unet.get_model_object("model_sampling"), 4
+        )
+        x_100 = torch.randn(1, 4, 8, 8, generator=torch.Generator().manual_seed(100))
+        x_101 = torch.randn(1, 4, 8, 8, generator=torch.Generator().manual_seed(101))
+        x_b2 = torch.cat([x_100, x_101], dim=0)
+
+        for cid in ("res_2m", "res_2s", "deis_2m"):
+            s_fn = getattr(sys.modules["comfy.k_diffusion.sampling"], f"sample_{cid}")
+            base_extra = dict(dummy_sampler.sampler_extra_args)
+
+            dummy_sampler.p.seeds = [100]
+            out_100 = s_fn(
+                cfg_denoiser,
+                x_100.clone(),
+                sigmas=disc_sigmas.clone(),
+                extra_args={**base_extra, "seed": 100},
+                disable=True,
+            )
+            dummy_sampler.p.seeds = [101]
+            out_101 = s_fn(
+                cfg_denoiser,
+                x_101.clone(),
+                sigmas=disc_sigmas.clone(),
+                extra_args={**base_extra, "seed": 101},
+                disable=True,
+            )
+            assert not torch.allclose(out_100, out_101), f"{cid}: seeds 100 and 101 unexpectedly produced identical outputs"
+
+            # 1a. Via extra_args["row_seeds"] = [100, 101]
+            dummy_sampler.p.seeds = [999, 998]
+            out_row_seeds = s_fn(
+                cfg_denoiser,
+                x_b2.clone(),
+                sigmas=disc_sigmas.clone(),
+                extra_args={**base_extra, "row_seeds": [100, 101], "seed": 100},
+                disable=True,
+            )
+            diff0 = float((out_row_seeds[0:1] - out_100).abs().max().item())
+            diff1 = float((out_row_seeds[1:2] - out_101).abs().max().item())
+            assert diff0 < 1e-6, f"{cid} row_seeds row 0 max_abs_diff={diff0}"
+            assert diff1 < 1e-6, f"{cid} row_seeds row 1 max_abs_diff={diff1}"
+
+            # 1b. Via model.sampler.p.seeds = [100, 101]
+            dummy_sampler.p.seeds = [100, 101]
+            out_p_seeds = s_fn(
+                cfg_denoiser,
+                x_b2.clone(),
+                sigmas=disc_sigmas.clone(),
+                extra_args=dict(base_extra),
+                disable=True,
+            )
+            diff0_p = float((out_p_seeds[0:1] - out_100).abs().max().item())
+            diff1_p = float((out_p_seeds[1:2] - out_101).abs().max().item())
+            assert diff0_p < 1e-6, f"{cid} p.seeds row 0 max_abs_diff={diff0_p}"
+            assert diff1_p < 1e-6, f"{cid} p.seeds row 1 max_abs_diff={diff1_p}"
+
+            # 1c. Multi-group single-row split: batch_size=1 with extra_args["seed"]=101 while p.seeds=[100, 101]
+            out_split_row1 = s_fn(
+                cfg_denoiser,
+                x_101.clone(),
+                sigmas=disc_sigmas.clone(),
+                extra_args={**base_extra, "seed": 101},
+                disable=True,
+            )
+            diff_split = float((out_split_row1 - out_101).abs().max().item())
+            assert diff_split < 1e-6, f"{cid} split row 1 max_abs_diff={diff_split}"
+
+        # 2. Native pipeline (guider.model_options["row_seeds"] = [100, 101]) across RES 2M, RES 2S, DEIS 2M
+        #    and gaussian / fractal / brownian / laplacian noise generators
+        unet_flow = _make_native_toy_unet(flow=True)
+        flow_sigmas = comfy.samplers.calculate_sigmas(unet_flow.get_model_object("model_sampling"), "bong_tangent", 4)
+
+        for cid in ("res_2m", "res_2s", "deis_2m"):
+            sampler_obj = comfy.samplers.sampler_object(cid)
+            for noise_t in ("gaussian", "fractal", "brownian", "laplacian"):
+                res4lyf_adapter.set_active_options(
+                    {
+                        "override_options": True,
+                        "eta": 0.65,
+                        "eta_substep": 0.65,
+                        "noise_sampler_type": noise_t,
+                        "noise_sampler_type_substep": noise_t,
+                    }
+                )
+                try:
+                    g100 = comfy.samplers.CFGGuider(unet_flow)
+                    g100.set_conds([], [])
+                    g100.set_cfg(1.0)
+                    out_n100 = g100.sample(
+                        x_100.clone(),
+                        torch.zeros_like(x_100),
+                        sampler_obj,
+                        flow_sigmas.clone(),
+                        disable_pbar=True,
+                        seed=100,
+                    )
+
+                    g101 = comfy.samplers.CFGGuider(unet_flow)
+                    g101.set_conds([], [])
+                    g101.set_cfg(1.0)
+                    out_n101 = g101.sample(
+                        x_101.clone(),
+                        torch.zeros_like(x_101),
+                        sampler_obj,
+                        flow_sigmas.clone(),
+                        disable_pbar=True,
+                        seed=101,
+                    )
+
+                    gb2 = comfy.samplers.CFGGuider(unet_flow)
+                    gb2.set_conds([], [])
+                    gb2.set_cfg(1.0)
+                    gb2.model_options["row_seeds"] = [100, 101]
+                    out_nb2 = gb2.sample(
+                        x_b2.clone(),
+                        torch.zeros_like(x_b2),
+                        sampler_obj,
+                        flow_sigmas.clone(),
+                        disable_pbar=True,
+                        seed=100,
+                    )
+                    d0 = float((out_nb2[0:1] - out_n100).abs().max().item())
+                    d1 = float((out_nb2[1:2] - out_n101).abs().max().item())
+                    assert d0 < 1e-6, f"Native {cid} ({noise_t}) row 0 max_abs_diff={d0}"
+                    assert d1 < 1e-6, f"Native {cid} ({noise_t}) row 1 max_abs_diff={d1}"
+                finally:
+                    res4lyf_adapter.clear_active_options()
+
+        # 3. PackedNoiseGenerator + 3D packed multi-stream latent sampling per-row bit-exactness
+        shapes_b1 = [(1, 4, 2, 4, 4), (1, 4, 8)]
+        shapes_b2 = [(2, 4, 2, 4, 4), (2, 4, 8)]
+        flat_n = 4 * 2 * 4 * 4 + 4 * 8  # 160
+        for packed_tail in ((1, flat_n), (10, 16)):
+            xp_100 = torch.randn(1, *packed_tail, dtype=torch.float64, generator=torch.Generator().manual_seed(100))
+            xp_101 = torch.randn(1, *packed_tail, dtype=torch.float64, generator=torch.Generator().manual_seed(101))
+            xp_b2 = torch.cat([xp_100, xp_101], dim=0)
+
+            for noise_t in ("gaussian", "fractal", "brownian", "laplacian"):
+                cls = NOISE_GENERATOR_CLASSES[noise_t]
+                g100 = PackedNoiseGenerator(cls, xp_100, shapes_b1, seed=100, sigma_min=0.01, sigma_max=1.0)
+                g101 = PackedNoiseGenerator(cls, xp_101, shapes_b1, seed=101, sigma_min=0.01, sigma_max=1.0)
+                gb2 = PackedNoiseGenerator(cls, xp_b2, shapes_b2, seed=[100, 101], sigma_min=0.01, sigma_max=1.0)
+                assert isinstance(gb2, BatchedNoiseGenerator)
+                if noise_t == "fractal":
+                    g100.update(alpha=1.0, k=1.0, scale=0.1)
+                    g101.update(alpha=1.0, k=1.0, scale=0.1)
+                    gb2.update(alpha=1.0, k=1.0, scale=0.1)
+                for s_hi, s_lo in ((0.9, 0.6), (0.6, 0.3)):
+                    sig_hi = torch.tensor(s_hi, dtype=torch.float64)
+                    sig_lo = torch.tensor(s_lo, dtype=torch.float64)
+                    n100 = g100(sigma=sig_hi, sigma_next=sig_lo)
+                    n101 = g101(sigma=sig_hi, sigma_next=sig_lo)
+                    nb2 = gb2(sigma=sig_hi, sigma_next=sig_lo)
+                    assert nb2.shape == xp_b2.shape
+                    assert float((nb2[0:1] - n100).abs().max().item()) < 1e-6, f"Packed {noise_t} {packed_tail} row 0 mismatch"
+                    assert float((nb2[1:2] - n101).abs().max().item()) < 1e-6, f"Packed {noise_t} {packed_tail} row 1 mismatch"
+
+        # Full sample_rk_beta run on packed [B, 1, N] multi-stream latent
+        def wrapped_native(x, sigma, **kwargs):
+            return x * 0.15
+
+        wrapped_native.inner_model = types.SimpleNamespace(inner_model=unet_flow.model, conds={})
+
+        xp_100_f32 = torch.randn(1, 1, flat_n, generator=torch.Generator().manual_seed(100))
+        xp_101_f32 = torch.randn(1, 1, flat_n, generator=torch.Generator().manual_seed(101))
+        xp_b2_f32 = torch.cat([xp_100_f32, xp_101_f32], dim=0)
+        for rk_t in ("res_2m", "res_2s"):
+            p_out_100 = sample_rk_beta(
+                wrapped_native,
+                xp_100_f32.clone(),
+                flow_sigmas.clone(),
+                extra_args={"model_options": {"transformer_options": {}}},
+                disable=True,
+                rk_type=rk_t,
+                eta=0.6,
+                eta_substep=0.6,
+                noise_sampler_type="fractal",
+                noise_sampler_type_substep="laplacian",
+                noise_seed=100,
+                latent_shapes=shapes_b1,
+            )
+            p_out_101 = sample_rk_beta(
+                wrapped_native,
+                xp_101_f32.clone(),
+                flow_sigmas.clone(),
+                extra_args={"model_options": {"transformer_options": {}}},
+                disable=True,
+                rk_type=rk_t,
+                eta=0.6,
+                eta_substep=0.6,
+                noise_sampler_type="fractal",
+                noise_sampler_type_substep="laplacian",
+                noise_seed=101,
+                latent_shapes=shapes_b1,
+            )
+            p_out_b2 = sample_rk_beta(
+                wrapped_native,
+                xp_b2_f32.clone(),
+                flow_sigmas.clone(),
+                extra_args={"model_options": {"transformer_options": {}}},
+                disable=True,
+                rk_type=rk_t,
+                eta=0.6,
+                eta_substep=0.6,
+                noise_sampler_type="fractal",
+                noise_sampler_type_substep="laplacian",
+                noise_seed=[100, 101],
+                latent_shapes=shapes_b2,
+            )
+            assert float((p_out_b2[0:1] - p_out_100).abs().max().item()) < 1e-6
+            assert float((p_out_b2[1:2] - p_out_101).abs().max().item()) < 1e-6
+
+        # Explicit integer noise_seed in extra_options overrides per-row list cleanly
+        eo_override_out = sample_rk_beta(
+            wrapped_native,
+            x_b2.clone(),
+            flow_sigmas.clone(),
+            extra_args={"model_options": {"transformer_options": {}}},
+            disable=True,
+            rk_type="res_2m",
+            eta=0.5,
+            eta_substep=0.5,
+            noise_seed=[100, 101],
+            extra_options="noise_seed=777",
+        )
+        eo_ref_out = sample_rk_beta(
+            wrapped_native,
+            x_b2.clone(),
+            flow_sigmas.clone(),
+            extra_args={"model_options": {"transformer_options": {}}},
+            disable=True,
+            rk_type="res_2m",
+            eta=0.5,
+            eta_substep=0.5,
+            noise_seed=777,
+        )
+        assert float((eo_override_out - eo_ref_out).abs().max().item()) < 1e-6
+    finally:
+        res4lyf_adapter.clear_active_options()
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as data_dir:
         _bootstrap_cpu(data_dir)
@@ -356,6 +664,7 @@ def main() -> int:
         test_all_schedulers_flow_discrete_edm()
         test_native_and_classic_sampling_cpu()
         test_script_ui_and_lifecycle()
+        test_batch_per_row_seed_invariance()
     print("test_res4lyf_extension: ALL PASSED")
     return 0
 

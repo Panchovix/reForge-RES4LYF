@@ -2,7 +2,7 @@ import math
 import torch
 
 from torch  import Tensor
-from typing import Optional, Callable, Tuple, Dict, Any, Union, TYPE_CHECKING, TypeVar
+from typing import Optional, Callable, Tuple, List, Dict, Any, Union, TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
     from .rk_method_beta import RK_Method_Exponential, RK_Method_Linear
@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 import comfy.model_patcher
 import comfy.supported_models
 
-from .noise_classes import NOISE_GENERATOR_CLASSES, NOISE_GENERATOR_CLASSES_SIMPLE, PackedNoiseGenerator
+from .noise_classes import NOISE_GENERATOR_CLASSES, NOISE_GENERATOR_CLASSES_SIMPLE, BatchedNoiseGenerator, PackedNoiseGenerator
 from .constants     import MAX_STEPS
 
 from ..helper       import ExtraOptions, has_nested_attr, clamp_dtype, get_torch_device
@@ -199,8 +199,8 @@ class RK_NoiseSampler:
 
     def init_noise_samplers(self,
                             x                      : Tensor,              
-                            noise_seed             : int,
-                            noise_seed_substep     : int,
+                            noise_seed             : Union[int, List[int], Tuple[int, ...]],
+                            noise_seed_substep     : Union[int, List[int], Tuple[int, ...]],
                             noise_sampler_type     : str,
                             noise_sampler_type2    : str,
                             noise_mode_sde         : str,
@@ -236,8 +236,24 @@ class RK_NoiseSampler:
         if x.dtype != noise_dtype:
             x = x.to(noise_dtype)
 
-        if noise_seed >= 0:
-            seed = noise_seed
+        if isinstance(noise_seed, (list, tuple)) and len(noise_seed) == 1:
+            noise_seed = int(noise_seed[0])
+
+        if isinstance(noise_seed, (list, tuple)):
+            if len(noise_seed) == x.shape[0] and x.shape[0] > 1 and all(int(s) >= 0 for s in noise_seed):
+                seed = [int(s) for s in noise_seed]
+                RESplain("SDE noise seeds: ", seed, debug=True)
+            elif len(noise_seed) > 0 and int(noise_seed[0]) >= 0:
+                seed = int(noise_seed[0])
+                RESplain("SDE noise seed: ", seed, debug=True)
+            elif last_rng is not None:
+                seed = 0
+                RESplain("SDE noise seed: restoring from last_rng state", debug=True)
+            else:
+                seed = torch.initial_seed() + 1
+                RESplain("SDE noise seed: ", seed, " (set via torch.initial_seed()+1)", debug=True)
+        elif noise_seed >= 0:
+            seed = int(noise_seed)
             RESplain("SDE noise seed: ", seed, debug=True)
         elif last_rng is not None:
             seed = 0
@@ -246,8 +262,18 @@ class RK_NoiseSampler:
             seed = torch.initial_seed() + 1
             RESplain("SDE noise seed: ", seed, " (set via torch.initial_seed()+1)", debug=True)
 
-            
-        #seed2 = seed + MAX_STEPS #for substep noise generation. offset needed to ensure seeds are not reused
+        if isinstance(noise_seed_substep, (list, tuple)) and len(noise_seed_substep) == 1:
+            noise_seed_substep = int(noise_seed_substep[0])
+
+        if isinstance(noise_seed_substep, (list, tuple)):
+            if len(noise_seed_substep) == x.shape[0] and x.shape[0] > 1 and all(int(s) >= 0 for s in noise_seed_substep):
+                substep_seed = [int(s) for s in noise_seed_substep]
+            elif len(noise_seed_substep) > 0 and int(noise_seed_substep[0]) >= 0:
+                substep_seed = int(noise_seed_substep[0])
+            else:
+                substep_seed = [s + MAX_STEPS for s in seed] if isinstance(seed, list) else seed + MAX_STEPS
+        else:
+            substep_seed = int(noise_seed_substep)
             
         if latent_shapes is None:
             latent_shapes = self.latent_shapes
@@ -259,21 +285,37 @@ class RK_NoiseSampler:
             self.noise_sampler  = self._build_noise_sampler(NOISE_GENERATOR_CLASSES_SIMPLE.get(noise_sampler_type), x, seed, latent_shapes)
 
         if noise_sampler_type2 == "fractal":
-            self.noise_sampler2 = self._build_noise_sampler(NOISE_GENERATOR_CLASSES.get(noise_sampler_type2), x, noise_seed_substep, latent_shapes)
+            self.noise_sampler2 = self._build_noise_sampler(NOISE_GENERATOR_CLASSES.get(noise_sampler_type2), x, substep_seed, latent_shapes)
             self.noise_sampler2.update(alpha=alpha2, k=k2, scale=scale2)
         else:
-            self.noise_sampler2 = self._build_noise_sampler(NOISE_GENERATOR_CLASSES_SIMPLE.get(noise_sampler_type2), x, noise_seed_substep, latent_shapes)
+            self.noise_sampler2 = self._build_noise_sampler(NOISE_GENERATOR_CLASSES_SIMPLE.get(noise_sampler_type2), x, substep_seed, latent_shapes)
             
         if last_rng is not None:
             self.noise_sampler .generator.set_state(last_rng)
             self.noise_sampler2.generator.set_state(last_rng_substep)
             
             
-    def _build_noise_sampler(self, cls, x:Tensor, seed:int, latent_shapes):
+    def _build_noise_sampler(self, cls, x:Tensor, seed:Union[int, List[int], Tuple[int, ...]], latent_shapes):
+        if isinstance(seed, (list, tuple)):
+            if len(seed) == 1:
+                seed = int(seed[0])
+            elif len(seed) == x.shape[0] and x.shape[0] > 1 and all(int(s) >= 0 for s in seed):
+                b = x.shape[0]
+                row_latent_shapes = (
+                    [(1, *s[1:]) if len(s) > 0 and s[0] == b else s for s in latent_shapes]
+                    if latent_shapes is not None
+                    else None
+                )
+                return BatchedNoiseGenerator([
+                    self._build_noise_sampler(cls, x[i:i+1], int(seed[i]), row_latent_shapes)
+                    for i in range(b)
+                ])
+            else:
+                seed = int(seed[0]) if seed else 0
         # packed multi-stream latents get one generator per stream so structured noise sees each stream's real shape
         if is_packed_latent(latent_shapes) and x.dim() == 3:
-            return PackedNoiseGenerator(cls, x=x, latent_shapes=latent_shapes, seed=seed, sigma_min=self.sigma_min, sigma_max=self.sigma_max)
-        return cls(x=x, seed=seed, sigma_min=self.sigma_min, sigma_max=self.sigma_max)
+            return PackedNoiseGenerator(cls, x=x, latent_shapes=latent_shapes, seed=int(seed), sigma_min=self.sigma_min, sigma_max=self.sigma_max)
+        return cls(x=x, seed=int(seed), sigma_min=self.sigma_min, sigma_max=self.sigma_max)
 
     def set_substep_list(self, RK:Union["RK_Method_Exponential", "RK_Method_Linear"]) -> None:
         

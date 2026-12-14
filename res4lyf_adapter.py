@@ -6,10 +6,11 @@ import contextvars
 import dataclasses
 import logging
 import math
+import numbers
 import os
 import re
 import sys
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 
@@ -235,17 +236,63 @@ def _merge_extra_options(user_extra_options: str, default_dtype: str) -> str:
     return "\n".join(lines)
 
 
-def _resolve_seed(model: Any, extra_args: Dict[str, Any], active: Dict[str, Any]) -> int:
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, numbers.Integral) and not isinstance(val, bool) and int(val) >= 0
+
+
+def _resolve_seed(
+    model: Any,
+    extra_args: Dict[str, Any],
+    active: Dict[str, Any],
+    batch_size: int = 1,
+) -> Union[int, List[int]]:
     override_seed = active.get("noise_seed", -1)
-    if isinstance(override_seed, int) and override_seed >= 0:
-        return override_seed
-    seed = extra_args.get("seed")
-    if isinstance(seed, int) and seed >= 0:
-        return seed
+    if _is_nonneg_int(override_seed):
+        return int(override_seed)
+    if (
+        isinstance(override_seed, (list, tuple))
+        and len(override_seed) == batch_size
+        and batch_size >= 1
+        and all(_is_nonneg_int(s) for s in override_seed)
+    ):
+        return int(override_seed[0]) if batch_size == 1 else [int(s) for s in override_seed]
+
+    model_options = extra_args.get("model_options")
+    mo_row_seeds = model_options.get("row_seeds") if isinstance(model_options, dict) else None
+    for row_seeds in (extra_args.get("row_seeds"), mo_row_seeds, extra_args.get("seeds")):
+        if (
+            isinstance(row_seeds, (list, tuple))
+            and len(row_seeds) == batch_size
+            and batch_size >= 1
+            and all(_is_nonneg_int(s) for s in row_seeds)
+        ):
+            return int(row_seeds[0]) if batch_size == 1 else [int(s) for s in row_seeds]
+
     p = getattr(getattr(model, "sampler", None), "p", None)
-    seeds = getattr(p, "seeds", None)
-    if seeds and isinstance(seeds[0], int) and seeds[0] >= 0:
-        return int(seeds[0])
+    if p is None:
+        p = getattr(model, "p", None)
+    p_seeds = getattr(p, "seeds", None) if p is not None else None
+    if (
+        isinstance(p_seeds, (list, tuple))
+        and batch_size > 1
+        and len(p_seeds) >= batch_size
+        and all(_is_nonneg_int(s) for s in p_seeds[:batch_size])
+    ):
+        return [int(s) for s in p_seeds[:batch_size]]
+
+    seed = extra_args.get("seed")
+    if (
+        isinstance(seed, (list, tuple))
+        and len(seed) == batch_size
+        and batch_size >= 1
+        and all(_is_nonneg_int(s) for s in seed)
+    ):
+        return int(seed[0]) if batch_size == 1 else [int(s) for s in seed]
+    if _is_nonneg_int(seed):
+        return int(seed)
+
+    if isinstance(p_seeds, (list, tuple)) and p_seeds and _is_nonneg_int(p_seeds[0]):
+        return int(p_seeds[0])
     return -1
 
 
@@ -285,6 +332,8 @@ def make_res4lyf_sampler_fn(spec: Dict[str, Any]) -> Callable[..., torch.Tensor]
         implicit_diag = 1 if rk_spec.startswith("diag_implicit/") else 0
         implicit_full = 1 if rk_spec.startswith("fully_implicit/") else 0
 
+        batch_size = int(x.shape[0]) if x.ndim >= 1 else 1
+
         if use_override:
             eta = float(active.get("eta", default_eta))
             eta_substep = float(active.get("eta_substep", default_eta_substep))
@@ -305,7 +354,7 @@ def make_res4lyf_sampler_fn(spec: Dict[str, Any]) -> Callable[..., torch.Tensor]
             implicit_type = str(active.get("implicit_type", "predictor-corrector"))
             bongmath = bool(active.get("bongmath", True))
             extra_options_str = _merge_extra_options(str(active.get("extra_options", "")), _get_default_dtype_setting())
-            noise_seed = _resolve_seed(model, call_extra, active)
+            noise_seed = _resolve_seed(model, call_extra, active, batch_size=batch_size)
         else:
             eta = default_eta
             eta_substep = default_eta_substep
@@ -319,7 +368,7 @@ def make_res4lyf_sampler_fn(spec: Dict[str, Any]) -> Callable[..., torch.Tensor]
             implicit_type = "predictor-corrector"
             bongmath = True
             extra_options_str = _merge_extra_options("", _get_default_dtype_setting())
-            noise_seed = _resolve_seed(model, call_extra, {})
+            noise_seed = _resolve_seed(model, call_extra, {}, batch_size=batch_size)
 
         def _wrapped_callback(payload: Dict[str, Any]) -> None:
             if callback is None:

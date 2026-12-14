@@ -205,7 +205,7 @@ def sample_rk_beta(
 
         sde_noise                     : list    [Tensor]   = [],
 
-        noise_seed                    : int                = -1,
+        noise_seed                    : Union[int, List[int], Tuple[int, ...]] = -1,
         noise_initial                 : Optional[Tensor]   = None,
         image_initial                 : Optional[Tensor]   = None,
 
@@ -360,8 +360,28 @@ def sample_rk_beta(
     
     cfg_cw                      = EO("cfg_cw"                     , cfg_cw)
     
-    noise_seed                  = EO("noise_seed"                 , noise_seed)
-    noise_seed_substep          = EO("noise_seed_substep"         , noise_seed + MAX_STEPS)
+    if isinstance(noise_seed, (list, tuple)):
+        seed_list = [int(s) for s in noise_seed]
+        eo_seed_int = EO("noise_seed", "", ret_type=int)
+        if isinstance(eo_seed_int, int):
+            noise_seed = eo_seed_int
+        elif seed_list:
+            eo_seed_list = EO("noise_seed", seed_list)
+            noise_seed = int(eo_seed_list[0]) if len(eo_seed_list) == 1 else [int(s) for s in eo_seed_list]
+        else:
+            noise_seed = -1
+    else:
+        noise_seed = EO("noise_seed", noise_seed)
+
+    if isinstance(noise_seed, list):
+        eo_sub_int = EO("noise_seed_substep", "", ret_type=int)
+        if isinstance(eo_sub_int, int):
+            noise_seed_substep = eo_sub_int
+        else:
+            eo_sub_list = EO("noise_seed_substep", [s + MAX_STEPS for s in noise_seed])
+            noise_seed_substep = int(eo_sub_list[0]) if len(eo_sub_list) == 1 else [int(s) for s in eo_sub_list]
+    else:
+        noise_seed_substep = EO("noise_seed_substep", noise_seed + MAX_STEPS)
     
     pseudoimplicit_row_weights  = EO("pseudoimplicit_row_weights" , [1. for _ in range(100)])
     pseudoimplicit_step_weights = EO("pseudoimplicit_step_weights", [1. for _ in range(max(implicit_steps_diag, implicit_steps_full)+1)])

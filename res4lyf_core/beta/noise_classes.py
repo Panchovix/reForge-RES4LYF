@@ -619,11 +619,57 @@ class PerlinNoiseGenerator(NoiseGenerator):
                 
         return noise / noise.std()
     
+class BatchedNoiseGenerator:
+    # one generator per batch row so per-image seeds remain isolated across batch_size > 1
+    def __init__(self, generators):
+        if not generators:
+            raise ValueError("BatchedNoiseGenerator requires at least one child generator")
+        self.generators = list(generators)
+        first = self.generators[0]
+        first_shape = tuple(getattr(first, "out_size", first.size))
+        self.size = (sum(tuple(getattr(g, "out_size", g.size))[0] for g in self.generators), *first_shape[1:])
+        self.out_size = self.size
+        self.dtype = first.dtype
+        self.layout = first.layout
+        self.device = first.device
+        self.seeds = [getattr(g, "seed", None) for g in self.generators]
+        self.seed = self.seeds[0]
+
+    @property
+    def generator(self):
+        return self.generators[0].generator
+
+    def update(self, **kwargs):
+        results = [gen.update(**kwargs) for gen in self.generators]
+        return results[0]
+
+    def generate(self, **kwargs):
+        return self(**kwargs)
+
+    def __call__(self, **kwargs):
+        return torch.cat([gen(**kwargs) for gen in self.generators], dim=0)
+
+
 class PackedNoiseGenerator:
     # one generator per stream of a packed multi-stream latent, outputs repacked to the flat [b, 1, n] layout
+    def __new__(cls_self, cls, x, latent_shapes, seed=42, sigma_min=None, sigma_max=None, **kwargs):
+        if isinstance(seed, (list, tuple)) and len(seed) == x.shape[0] and x.shape[0] > 1:
+            b = x.shape[0]
+            row_shapes = [(1, *s[1:]) if len(s) > 0 and s[0] == b else s for s in latent_shapes]
+            return BatchedNoiseGenerator([
+                cls_self(cls, x[i:i+1], row_shapes, seed=int(seed[i]), sigma_min=sigma_min, sigma_max=sigma_max, **kwargs)
+                for i in range(b)
+            ])
+        return super().__new__(cls_self)
+
     def __init__(self, cls, x, latent_shapes, seed=42, sigma_min=None, sigma_max=None, **kwargs):
+        if isinstance(seed, (list, tuple)):
+            seed = int(seed[0]) if seed else 42
+        else:
+            seed = int(seed)
         self.x         = x
         self.size      = x.shape
+        self.out_size  = tuple(x.shape)
         self.dtype     = x.dtype
         self.layout    = x.layout
         self.device    = x.device
@@ -636,12 +682,12 @@ class PackedNoiseGenerator:
                                     sigma_min=sigma_min, sigma_max=sigma_max, **kwargs))
 
     def update(self, **kwargs):
-        for stream in self.streams:
-            stream.update(**kwargs)
+        results = [stream.update(**kwargs) for stream in self.streams]
+        return results[0] if results else ()
 
     def __call__(self, **kwargs):
         noise = [stream(**kwargs).reshape(self.size[0], 1, -1) for stream in self.streams]
-        return torch.cat(noise, dim=-1)
+        return torch.cat(noise, dim=-1).reshape(self.size)
 
 
 from functools import partial
